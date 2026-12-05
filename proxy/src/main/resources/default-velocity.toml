@@ -59,10 +59,14 @@ sample-players-in-ping = false
 # If not enabled (default is true) player IP addresses will be replaced by <ip address withheld> in logs
 enable-player-address-logging = true
 
-[ely-by]
-# Enable fallback authentication via Ely.by if Mojang session verification returns 204 (not found).
+[[authentication-providers]]
+type = "mojang"
+enabled = true
+# session-server-url = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
+
+[[authentication-providers]]
+type = "ely-by"
 enabled = false
-# Ely.by hasJoined endpoint URL.
 session-server-url = "https://authserver.ely.by/session/hasJoined"
 
 [ping-passthrough]

@@ -34,8 +34,10 @@ import com.velocitypowered.proxy.VelocityServer;
 import com.velocitypowered.proxy.config.VelocityConfiguration;
 import com.velocitypowered.proxy.connection.MinecraftConnection;
 import com.velocitypowered.proxy.connection.MinecraftSessionHandler;
+import com.velocitypowered.proxy.connection.client.auth.AuthenticationProvider;
 import com.velocitypowered.proxy.connection.client.auth.AuthenticationResult;
 import com.velocitypowered.proxy.connection.client.auth.ElyByAuthenticationProvider;
+import com.velocitypowered.proxy.connection.client.auth.MojangAuthenticationProvider;
 import com.velocitypowered.proxy.crypto.IdentifiedKeyImpl;
 import com.velocitypowered.proxy.protocol.StateRegistry;
 import com.velocitypowered.proxy.protocol.netty.MinecraftDecoder;
@@ -55,7 +57,9 @@ import java.security.KeyPair;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -65,6 +69,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Handles authenticating the player to Mojang's servers.
@@ -196,7 +201,7 @@ public class InitialLoginSessionHandler implements MinecraftSessionHandler {
       if (inbound.getIdentifiedKey() != null) {
         IdentifiedKey playerKey = inbound.getIdentifiedKey();
         if (!playerKey.verifyDataSignature(packet.getVerifyToken(), verify,
-            Longs.toByteArray(packet.getSalt()))) {
+                Longs.toByteArray(packet.getSalt()))) {
           throw new IllegalStateException("Invalid client public signature.");
         }
       } else {
@@ -214,91 +219,96 @@ public class InitialLoginSessionHandler implements MinecraftSessionHandler {
 
       String serverId = generateServerId(decryptedSharedSecret, serverKeyPair.getPublic());
       String playerIp = ((InetSocketAddress) mcConnection.getRemoteAddress()).getHostString();
-      String ipParam = server.getConfiguration().shouldPreventClientProxyConnections() ? playerIp : null;
+      String ipParam = server.getConfiguration().shouldPreventClientProxyConnections()
+              ? playerIp : null;
 
-      String url = String.format(MOJANG_HASJOINED_URL,
-          urlFormParameterEscaper().escape(login.getUsername()), serverId);
+      String userAgent = server.getVersion().getName()
+              + "/" + server.getVersion().getVersion();
 
-      if (server.getConfiguration().shouldPreventClientProxyConnections()) {
-        url += "&ip=" + urlFormParameterEscaper().escape(playerIp);
+      List<AuthenticationProvider> providers = buildAuthenticationProviders(userAgent);
+      if (providers.isEmpty()) {
+        logger.error("No authentication providers configured for {} ({})",
+                login.getUsername(), playerIp);
+        inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
+        return true;
       }
 
-      final String userAgent = server.getVersion().getName()
-          + "/" + server.getVersion().getVersion();
-      final HttpRequest httpRequest = HttpRequest.newBuilder()
-              .setHeader("User-Agent", userAgent)
-              .uri(URI.create(url))
-              .timeout(Duration.ofSeconds(10)) //I think server.getConfiguration().getReadTimeout() is too much (30sec)
-              .build();
-
-      VelocityConfiguration.ElyByConfig elyByConfig = server.getConfiguration().getElyByConfig();
-      ElyByAuthenticationProvider elyByProvider = new ElyByAuthenticationProvider(elyByConfig.sessionServerUrl(), userAgent);
       //noinspection resource
       final HttpClient httpClient = server.createHttpClient();
-
-      httpClient.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofString())
-        .<CompletionStage<Void>>handleAsync((mojangResponse, throwable) -> {
-          if (mcConnection.isClosed()) {
-            return CompletableFuture.completedFuture(null);
-          }
-
-          if (throwable != null) {
-            logger.error("Unable to authenticate player", throwable);
-            inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
-            return CompletableFuture.completedFuture(null);
-          }
-
-          if (mojangResponse.statusCode() == 200) {
-            final GameProfile profile = GENERAL_GSON.fromJson(mojangResponse.body(), GameProfile.class);
-            completeAuthentication(profile, serverId);
-            return CompletableFuture.completedFuture(null);
-          }
-
-          if (mojangResponse.statusCode() == 204) {
-            if (!elyByConfig.enabled()) {
-              inbound.disconnect(
-                  Component.translatable("velocity.error.online-mode-only", NamedTextColor.RED));
-              return CompletableFuture.completedFuture(null);
-            }
-            return elyByProvider.authenticate(httpClient, login.getUsername(), serverId, ipParam)
-              .whenCompleteAsync((authResult, elyError) -> {
-                if (mcConnection.isClosed()) {
-                  return;
-                }
-
-                if (elyError != null) {
-                  logger.error("Unable to authenticate player via Ely.by", elyError);
-                  inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
-                  return;
-                }
-
-                switch (authResult) {
-                  case AuthenticationResult.Success(var profile) -> completeAuthentication(profile, serverId);
-                  case AuthenticationResult.NotFound() -> inbound.disconnect(
-                          Component.translatable("velocity.error.online-mode-only", NamedTextColor.RED));
-                  case AuthenticationResult.Failure(var statusCode, Throwable error) -> {
-                    logger.error("Ely.by authentication failed for {} ({}) with status {}",
-                            login.getUsername(), playerIp, statusCode, error);
-                    inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
-                  }
-                }
-              }, mcConnection.eventLoop())
-              .thenApply(ignored -> null);
-          }
-
-          logger.error(
-                  "Got an unexpected error code {} whilst contacting Mojang to log in {} ({})",
-                  mojangResponse.statusCode(), login.getUsername(), playerIp);
-          inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
-          return CompletableFuture.completedFuture(null);
-        }, mcConnection.eventLoop())
-        .thenCompose(Function.identity())
-          .whenComplete((ignored, throwable) -> httpClient.close());
+      authenticateWithProviders(
+              providers, 0, httpClient, login.getUsername(), serverId, ipParam, playerIp)
+              .whenComplete((ignored, throwable) -> httpClient.close());
     } catch (GeneralSecurityException e) {
       logger.error("Unable to enable encryption", e);
       mcConnection.close(true);
     }
     return true;
+  }
+
+  private List<AuthenticationProvider> buildAuthenticationProviders(String userAgent) {
+    List<AuthenticationProvider> providers = new ArrayList<>();
+    for (VelocityConfiguration.AuthenticationProviderConfig config :
+            server.getConfiguration().getAuthenticationProviders()) {
+      if (!config.enabled()) {
+        continue;
+      }
+      AuthenticationProvider provider = switch (config.type()) {
+        case MOJANG -> new MojangAuthenticationProvider(config.sessionServerUrl(), userAgent);
+        case ELY_BY -> new ElyByAuthenticationProvider(config.sessionServerUrl(), userAgent);
+      };
+      providers.add(provider);
+    }
+    return providers;
+  }
+
+  private CompletableFuture<Void> authenticateWithProviders(
+          List<AuthenticationProvider> providers,
+          int index,
+          HttpClient httpClient,
+          String username,
+          String serverId,
+          @Nullable String ipParam,
+          String playerIp) {
+    if (mcConnection.isClosed()) {
+      return CompletableFuture.completedFuture(null);
+    }
+
+    if (index >= providers.size()) {
+      inbound.disconnect(
+              Component.translatable("velocity.error.online-mode-only", NamedTextColor.RED));
+      return CompletableFuture.completedFuture(null);
+    }
+
+    AuthenticationProvider provider = providers.get(index);
+    return provider.authenticate(httpClient, username, serverId, ipParam)
+            .handleAsync((result, throwable) -> {
+              if (mcConnection.isClosed()) {
+                return CompletableFuture.<Void>completedFuture(null);
+              }
+
+              if (throwable != null) {
+                logger.error("Unable to authenticate player {} ({}) via {}",
+                        username, playerIp, provider.name(), throwable);
+                inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
+                return CompletableFuture.<Void>completedFuture(null);
+              }
+
+              return switch (result) {
+                case AuthenticationResult.Success(var profile) -> {
+                  completeAuthentication(profile, serverId);
+                  yield CompletableFuture.<Void>completedFuture(null);
+                }
+                case AuthenticationResult.NotFound() -> authenticateWithProviders(
+                        providers, index + 1, httpClient, username, serverId, ipParam, playerIp);
+                case AuthenticationResult.Failure(var statusCode, Throwable error) -> {
+                  logger.error("{} authentication failed for {} ({}) with status {}",
+                          provider.name(), username, playerIp, statusCode, error);
+                  inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
+                  yield CompletableFuture.<Void>completedFuture(null);
+                }
+              };
+            }, mcConnection.eventLoop())
+            .thenCompose(Function.identity());
   }
 
   private void completeAuthentication(final GameProfile profile, final String serverId) {
