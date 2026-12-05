@@ -44,12 +44,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Random;
+import java.util.*;
+
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.apache.logging.log4j.LogManager;
@@ -63,6 +59,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 public class VelocityConfiguration implements ProxyConfig {
 
   private static final Logger logger = LogManager.getLogger(VelocityConfiguration.class);
+  private static final List<AuthenticationProviderConfig> DEFAULT_AUTHENTICATION_PROVIDERS =
+          ImmutableList.of(AuthenticationProviderConfig.DEFAULT_MOJANG);
 
   @Expose
   private String bind = "0.0.0.0:25565";
@@ -73,7 +71,7 @@ public class VelocityConfiguration implements ProxyConfig {
   @Expose
   private boolean onlineMode = true;
   @Expose
-  private ElyByConfig elyByConfig = ElyByConfig.DEFAULT;
+  private List<AuthenticationProviderConfig> authenticationProviders = DEFAULT_AUTHENTICATION_PROVIDERS;
   @Expose
   private boolean preventClientProxyConnections = false;
   @Expose
@@ -113,18 +111,18 @@ public class VelocityConfiguration implements ProxyConfig {
   }
 
   private VelocityConfiguration(String bind, String motd, int showMaxPlayers, boolean onlineMode,
-      ElyByConfig elyByConfig,
-      boolean preventClientProxyConnections, boolean announceForge,
-      PlayerInfoForwarding playerInfoForwardingMode, byte[] forwardingSecret,
-      boolean onlineModeKickExistingPlayers, PingPassthroughMode pingPassthrough,
-      boolean samplePlayersInPing, boolean enablePlayerAddressLogging, Servers servers,
-      ForcedHosts forcedHosts, Advanced advanced, Query query, Metrics metrics,
-      boolean forceKeyAuthentication, PacketLimiterConfig packetLimiterConfig) {
+    List<AuthenticationProviderConfig> authenticationProviders,
+    boolean preventClientProxyConnections, boolean announceForge,
+    PlayerInfoForwarding playerInfoForwardingMode, byte[] forwardingSecret,
+    boolean onlineModeKickExistingPlayers, PingPassthroughMode pingPassthrough,
+    boolean samplePlayersInPing, boolean enablePlayerAddressLogging, Servers servers,
+    ForcedHosts forcedHosts, Advanced advanced, Query query, Metrics metrics,
+    boolean forceKeyAuthentication, PacketLimiterConfig packetLimiterConfig) {
     this.bind = bind;
     this.motd = motd;
     this.showMaxPlayers = showMaxPlayers;
     this.onlineMode = onlineMode;
-    this.elyByConfig = elyByConfig;
+    this.authenticationProviders = ImmutableList.copyOf(authenticationProviders);
     this.preventClientProxyConnections = preventClientProxyConnections;
     this.announceForge = announceForge;
     this.playerInfoForwardingMode = playerInfoForwardingMode;
@@ -167,20 +165,34 @@ public class VelocityConfiguration implements ProxyConfig {
           + "receive any support!");
     }
 
-    if (elyByConfig.enabled) {
-      if (elyByConfig.sessionServerUrl.isBlank()) {
-        logger.error("'session-server-url' option is empty.");
+    if (onlineMode && authenticationProviders.stream()
+            .noneMatch(AuthenticationProviderConfig::enabled)) {
+      logger.error("No enabled authentication providers configured while 'online-mode' is true.");
+      valid = false;
+    }
+
+    for (AuthenticationProviderConfig provider : authenticationProviders) {
+      if (!provider.enabled()) {
+        continue;
+      }
+
+      if (provider.sessionServerUrl().isBlank()) {
+        logger.error("'session-server-url' option for provider '{}' is empty.",
+                provider.type().configName());
         valid = false;
       } else {
         try {
-          URI uri = URI.create(elyByConfig.sessionServerUrl().trim());
-          if ((!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))
+          URI uri = URI.create(provider.sessionServerUrl().trim());
+          if ((!"http".equalsIgnoreCase(uri.getScheme())
+                  && !"https".equalsIgnoreCase(uri.getScheme()))
                   || uri.getHost() == null) {
-            logger.error("'session-server-url' must be a valid http/https URL.");
+            logger.error("'session-server-url' for provider '{}' must be a valid http/https URL.",
+                    provider.type().configName());
             valid = false;
           }
         } catch (IllegalArgumentException e) {
-          logger.error("'session-server-url' option does not contain a valid link", e);
+          logger.error("'session-server-url' for provider '{}' does not contain a valid link",
+                  provider.type().configName(), e);
           valid = false;
         }
       }
@@ -325,8 +337,8 @@ public class VelocityConfiguration implements ProxyConfig {
     return onlineMode;
   }
 
-  public ElyByConfig getElyByConfig() {
-    return elyByConfig;
+  public List<AuthenticationProviderConfig> getAuthenticationProviders() {
+    return authenticationProviders;
   }
 
   @Override
@@ -492,7 +504,7 @@ public class VelocityConfiguration implements ProxyConfig {
         .add("motd", motd)
         .add("showMaxPlayers", showMaxPlayers)
         .add("onlineMode", onlineMode)
-        .add("elyByConfig", elyByConfig)
+        .add("authenticationProviders", authenticationProviders)
         .add("playerInfoForwardingMode", playerInfoForwardingMode)
         .add("forwardingSecret", forwardingSecret)
         .add("announceForge", announceForge)
@@ -593,7 +605,7 @@ public class VelocityConfiguration implements ProxyConfig {
       final String bind = config.getOrElse("bind", "0.0.0.0:25565");
       final int maxPlayers = config.getIntOrElse("show-max-players", 500);
       final boolean onlineMode = config.getOrElse("online-mode", true);
-      final ElyByConfig elyByConfig = ElyByConfig.fromConfig(config.get("ely-by"));
+      final List<AuthenticationProviderConfig> authenticationProviders = AuthenticationProviderConfig.fromConfigList(config.get("authentication-providers"));
       final boolean forceKeyAuthentication = config.getOrElse("force-key-authentication", true);
       final boolean announceForge = config.getOrElse("announce-forge", true);
       final boolean preventClientProxyConnections = config.getOrElse(
@@ -616,7 +628,7 @@ public class VelocityConfiguration implements ProxyConfig {
               motd,
               maxPlayers,
               onlineMode,
-              elyByConfig,
+              authenticationProviders,
               preventClientProxyConnections,
               announceForge,
               forwardingMode,
@@ -1067,32 +1079,90 @@ public class VelocityConfiguration implements ProxyConfig {
   }
 
   /**
-   * Configuration for the Ely.by authentication fallback.
-   *
-   * @param enabled whether the Ely.by fallback is enabled
-   * @param sessionServerUrl the Ely.by session server URL
+   * Supported session authentication provider types.
    */
-  public record ElyByConfig(boolean enabled, String sessionServerUrl) {
+  public enum AuthenticationProviderType {
+    MOJANG("mojang", "https://sessionserver.mojang.com/session/minecraft/hasJoined"),
+    ELY_BY("ely-by", "https://authserver.ely.by/session/hasJoined");
 
-    public static final ElyByConfig DEFAULT = new ElyByConfig(
-        false,
-        "https://authserver.ely.by/session/hasJoined"
-    );
+    private final String configName;
+    private final String defaultSessionServerUrl;
+
+    AuthenticationProviderType(String configName, String defaultSessionServerUrl) {
+      this.configName = configName;
+      this.defaultSessionServerUrl = defaultSessionServerUrl;
+    }
+
+    public String configName() {
+      return configName;
+    }
+
+    public String defaultSessionServerUrl() {
+      return defaultSessionServerUrl;
+    }
 
     /**
-     * Returns an {@code ElyByConfig} from a config section, or the default if the section is null.
-     *
-     * @param config the configuration object to parse
-     * @return the Ely.by config, or the default if {@code config} is null
+     * Parses an {@link AuthenticationProviderType} from its config identifier.
      */
-    public static ElyByConfig fromConfig(@Nullable CommentedConfig config) {
-      if (config == null) {
-        return DEFAULT;
+    public static AuthenticationProviderType fromConfig(@Nullable String value) {
+      if (value == null || value.isBlank()) {
+        throw new IllegalArgumentException("Authentication provider 'type' must not be empty.");
       }
-      return new ElyByConfig(
-          config.getOrElse("enabled", DEFAULT.enabled()),
-          config.getOrElse("session-server-url", DEFAULT.sessionServerUrl())
-      );
+      String normalized = value.trim().toLowerCase(Locale.ROOT);
+      return switch (normalized) {
+        case "mojang" -> MOJANG;
+        case "ely-by", "elyby", "ely_by" -> ELY_BY;
+        default -> throw new IllegalArgumentException(
+                "Unknown authentication provider type: " + value);
+      };
+    }
+  }
+
+  /**
+   * Configuration for a single authentication provider.
+   *
+   * @param type             the provider type
+   * @param enabled          whether this provider is enabled
+   * @param sessionServerUrl the session server URL for this provider
+   */
+  public record AuthenticationProviderConfig(
+          AuthenticationProviderType type,
+          boolean enabled,
+          String sessionServerUrl) {
+
+    public static final AuthenticationProviderConfig DEFAULT_MOJANG =
+            new AuthenticationProviderConfig(
+                    AuthenticationProviderType.MOJANG,
+                    true,
+                    AuthenticationProviderType.MOJANG.defaultSessionServerUrl()
+            );
+
+    /**
+     * Parses a list of {@link AuthenticationProviderConfig} from a TOML array of tables,
+     * or returns the default provider list if the key is absent.
+     */
+    public static List<AuthenticationProviderConfig> fromConfigList(@Nullable Object raw) {
+      if (raw == null) {
+        return DEFAULT_AUTHENTICATION_PROVIDERS;
+      }
+      if (!(raw instanceof List<?> entries)) {
+        throw new IllegalArgumentException(
+                "'authentication-providers' must be a list of tables.");
+      }
+
+      List<AuthenticationProviderConfig> providers = new ArrayList<>(entries.size());
+      for (Object entryObj : entries) {
+        if (!(entryObj instanceof UnmodifiableConfig entry)) {
+          throw new IllegalArgumentException(
+                  "Each entry in 'authentication-providers' must be a table.");
+        }
+        AuthenticationProviderType type =
+                AuthenticationProviderType.fromConfig(entry.get("type"));
+        boolean enabled = entry.getOrElse("enabled", true);
+        String url = entry.getOrElse("session-server-url", type.defaultSessionServerUrl());
+        providers.add(new AuthenticationProviderConfig(type, enabled, url));
+      }
+      return ImmutableList.copyOf(providers);
     }
   }
 }
