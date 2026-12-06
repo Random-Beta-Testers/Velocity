@@ -78,6 +78,7 @@ $RECYCLE.BIN/
 gradle-app.setting
 !gradle-wrapper.jar
 .gradletasknamecache
+/build-logic/
 
 ### Other trash ###
 logs/
