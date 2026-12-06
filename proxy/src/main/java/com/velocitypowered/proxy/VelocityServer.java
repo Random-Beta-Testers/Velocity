@@ -700,8 +700,11 @@ public class VelocityServer implements ProxyServer, ForwardingAudience {
     this.cm.closeEndpoints(false);
   }
 
-  public HttpClient createHttpClient() {
-    return cm.createHttpClient();
+  /**
+   * @return cached httpClient
+   */
+  public HttpClient getHttpClient() {
+    return cm.getHttpClient();
   }
 
   public @MonotonicNonNull Ratelimiter<InetAddress> getIpAttemptLimiter() {

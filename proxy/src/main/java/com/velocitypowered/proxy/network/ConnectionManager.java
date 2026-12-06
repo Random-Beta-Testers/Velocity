@@ -74,6 +74,7 @@ public final class ConnectionManager {
 
   private final SeparatePoolInetNameResolver resolver;
   private final ExecutorService httpExecutor;
+  private final HttpClient httpClient;
 
   /**
    * Initializes the {@code ConnectionManager}.
@@ -104,6 +105,7 @@ public final class ConnectionManager {
     );
     executor.allowCoreThreadTimeOut(true);
     this.httpExecutor = executor;
+    this.httpClient = buildHttpClient();
   }
 
   public void logChannelInformation() {
@@ -286,6 +288,7 @@ public final class ConnectionManager {
     this.closeEndpoints(true);
 
     this.httpExecutor.shutdown();
+    this.httpClient.shutdown();
     this.resolver.shutdown();
   }
 
@@ -297,8 +300,7 @@ public final class ConnectionManager {
     return this.serverChannelInitializer;
   }
 
-  @SuppressWarnings("checkstyle:MissingJavadocMethod")
-  public HttpClient createHttpClient() {
+  public HttpClient buildHttpClient() {
     int timeoutMs = this.server.getConfiguration().getConnectTimeout();
     Duration connectTimeout = Duration.ofMillis(timeoutMs > 0 ? timeoutMs : 3000);
 
@@ -306,6 +308,10 @@ public final class ConnectionManager {
         .executor(this.httpExecutor)
         .connectTimeout(connectTimeout)
         .build();
+  }
+
+  public HttpClient getHttpClient() {
+    return httpClient;
   }
 
   public BackendChannelInitializerHolder getBackendChannelInitializer() {
